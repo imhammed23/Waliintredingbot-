@@ -1,477 +1,344 @@
 import os
+import time
+import logging
 import requests
 from flask import Flask, request, jsonify
 import telebot
 from telebot import types
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("waliif_bot")
+
+
+def _parse_admin_chat_id() -> int:
+    raw = (os.getenv("ADMIN_CHAT_ID") or "").strip()
+    if not raw:
+        return 0
+    try:
+        return int(raw)
+    except ValueError:
+        return 0
+
+
 TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "0") or "0")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip()
+ADMIN_CHAT_ID = _parse_admin_chat_id()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
 if not TOKEN:
-    raise RuntimeError("Missing TELEGRAM_TOKEN environment variable.")
+    logger.warning("Missing TELEGRAM_TOKEN environment variable.")
 
 bot = telebot.TeleBot(TOKEN, parse_mode=None)
 app = Flask(__name__)
 
-# In-memory state (for multi-instance/restart persistence, move to DB/Redis later)
-user_languages = {}
-user_selected_category = {}
-user_selected_service = {}
+# In-memory user language & last category state
+USER_STATE = {}
 
-SERVICES = {
-    "payment_bot": {
-        "btn": {
-            "om": "💳 Payment approval bot",
-            "am": "💳 Payment approval bot",
-            "en": "💳 Payment approval bot",
-        },
-        "prompt": {
-            "om": "Tajaajila Payment approval bot filattan! 💳\nMaaloo karaa kaffaltii (bankii, Telebirr, kkf) fi fedhii keessan nuuf barreessaa.",
-            "am": "የPayment approval bot አገልግሎት መርጠዋል! 💳\nእባክዎ የክፍያ መንገዶችን (ባንክ፣ ቴሌብር፣ ወዘተ.) እና ፍላጎትዎን ይጻፉ።",
-            "en": "You selected Payment approval bot! 💳\nPlease share your payment methods (banks, Telebirr, etc.) and requirements.",
-        },
-    },
-    "price_forecast": {
-        "btn": {
-            "om": "📈 Forecast future price Code",
-            "am": "📈 Forecast future price Code",
-            "en": "📈 Forecast future price Code",
-        },
-        "prompt": {
-            "om": "Tajaajila Forecast future price Code filattan! 📈\nMaaloo gosa meeshaa/gabaa (data) fi yeroo tilmaamaa nuuf ibsaa.",
-            "am": "የForecast future price Code አገልግሎት መርጠዋል! 📈\nእባክዎ የገበያ/ዳታ አይነት እና የትንበያ ጊዜ ይግለጹ።",
-            "en": "You selected Forecast future price Code! 📈\nPlease share your dataset/market type and forecast horizon.",
-        },
-    },
-    "website_app": {
-        "btn": {
-            "om": "🌐 Website application",
-            "am": "🌐 Website application",
-            "en": "🌐 Website application",
-        },
-        "prompt": {
-            "om": "Tajaajila Website application filattan! 🌐\nMaaloo gosa weebsaayitii (suuqii, portfolio, dashboard, kkf) nuuf barreessaa.",
-            "am": "የWebsite application አገልግሎት መርጠዋል! 🌐\nእባክዎ የሚፈልጉትን የድረ-ገጽ አይነት (E-commerce, Dashboard, ወዘተ.) ይጻፉ።",
-            "en": "You selected Website application! 🌐\nPlease describe the website type (storefront, portal, dashboard, etc.).",
-        },
-    },
-    "proposal_gen": {
-        "btn": {
-            "om": "💡 Business idea proposal generator website",
-            "am": "💡 Business idea proposal generator website",
-            "en": "💡 Business idea proposal generator website",
-        },
-        "prompt": {
-            "om": "Tajaajila Business idea proposal generator website filattan! 💡\nMaaloo afaan, caasaa gabaasaa (PDF/export), fi fedhii keessan ibsaa.",
-            "am": "የBusiness idea proposal generator website አገልግሎት መርጠዋል! 💡\nእባክዎ ቋንቋ፣ የሪፖርት አወጣጥ እና ፍላጎትዎን ይግለጹ።",
-            "en": "You selected Business idea proposal generator website! 💡\nShare your target languages, export needs, and key features.",
-        },
-    },
-    "video_gen": {
-        "btn": {
-            "om": "🎬 Video generator website application",
-            "am": "🎬 Video generator website application",
-            "en": "🎬 Video generator website application",
-        },
-        "prompt": {
-            "om": "Tajaajila Video generator website application filattan! 🎬\nMaaloo gosa viidiyoo (ads, reels, avatar, kkf) fi baajata tilmaamaa nuuf ergaa.",
-            "am": "የVideo generator website application አገልግሎት መርጠዋል! 🎬\nእባክዎ የቪዲዮ አይነት (ማስታወቂያ፣ Reels፣ ወዘተ.) እና የሚፈልጉትን ባህሪ ይላኩ።",
-            "en": "You selected Video generator website application! 🎬\nShare your video format (ads, shorts, templates) and desired features.",
-        },
-    },
-}
-
-SERVICE_ORDER = [
-    "payment_bot",
-    "price_forecast",
-    "website_app",
-    "proposal_gen",
-    "video_gen",
+CATEGORIES = [
+    ("digital", "Digital Marketing & Tech", "ዲጂታል ማርኬቲንግ እና ቴክ", "Digital Marketing & Tech"),
+    ("realestate", "Real Estate / Houses", "ሪል እስቴት / ቤቶች", "Real Estate / Houses"),
+    ("construction", "Construction Materials", "የግንባታ እቃዎች", "Construction Materials"),
+    ("vehicles", "Vehicles / Cars", "ተሽከርካሪዎች / መኪኖች", "Vehicles / Cars"),
+    ("clothing", "Clothing", "አልባሳት", "Clothing"),
+    ("electronics", "Electronics", "ኤሌክትሮኒክስ", "Electronics"),
+    ("coffee", "Coffee", "ቡና", "Coffee"),
+    ("furniture", "Household Furniture", "የቤት እቃዎች", "Household Furniture"),
+    ("minimarket", "Mini Market", "ሚኒ ማርኬት", "Mini Market"),
+    ("grains", "Food Grains", "እህል / ጥራጥሬ", "Food Grains"),
+    ("other", "+ Other", "+ ሌላ", "+ Other"),
+    ("contact", "Contact Us", "ያግኙን", "Contact Us"),
 ]
 
-TEXTS = {
-    "om": {
-        "choose_lang": (
-            "Maaloo afaan itti fayyadamuu barbaaddan filadhaa:\n"
-            "Please select your preferred language:\n"
-            "እባክዎ የሚፈልጉትን ቋንቋ ይምረጡ፡"
-        ),
-        "welcome": (
-            "Baga nagaan gara Waliin digital marketing bot dhuftan! 🚀🛍️\n\n"
-            "Gaafii: Daldala keessaniif Maal isin barbaachisa?\n"
-            "✓ Payment approval bot\n"
-            "✓ Forecast future price Code\n"
-            "✓ Website application\n"
-            "✓ Business idea proposal generator website\n"
-            "✓ Video generator website application\n\n"
-            "Akka fedhii keessaniitti gatii madaalawaan isiniif hojjanna.\n"
-            "Gatii gaafachuuf tajaajila armaan gadii tuqaa ykn yaada keessan barreessaa! 💬\n\n"
-            "📌 Nu Hordofaa & Nu Quunnamaa:\n"
-            "1. Join Community: https://t.me/imhammed2\n"
-            "2. Join Group: https://t.me/siifanupdat\n"
-            "3. Email: imhammed23@gmail.com\n"
-            "4. Phone: +251942422198"
-        ),
-        "change_lang_btn": "🌐 Afaan Jijjiiri (Language)",
-        "quote_cta": "Gatii gaafachuuf lakkoofsa bilbilaa fi ibsa gabaabaa asirratti nuuf ergaa.",
-        "fallback": (
-            "✅ Galatoomaa! Ergaan keessan galmaa'eera.\n"
-            "Yoo filannoo barbaaddan menu armaan gadii fayyadamaa, /start tuqaa, "
-            "ykn afaan jijjiiruuf /lang fayyadamaa."
-        ),
-        "categories": {
-            "digital_marketing": (
-                "💻 Digital Marketing & Tech",
-                "Baga nagaan gara Waliin digital marketing bot dhuftan! 💻\n\n"
-                "Tajaajila gatii gaafachuu barbaaddan armaan gadii keessaa filadhaa:",
-            ),
-            "house": ("🏠 Mana Gurgurtaa", "Kutaa Mana Gurgurtaa filattan! 🏠\n\nMana jireenyaa moo mana daldalaa barbaaddu? Iddoo kamirraa?"),
-            "construction": ("🏗️ Meeshaa Construction", "Kutaa Meeshaalee Ijaarsaa filattan! 🏗️\n\nSimaatoo, qorqoorroo, sibiila moo maal isiniif dhiyeessina?"),
-            "car": ("🚗 Konkolaataa", "Kutaa Konkolaataa filattan! 🚗\n\nKonkolaataa fe'isaa moo kan geejjibaa barbaaddu? Gosa kam?"),
-            "clothes": ("👕 Uffata", "Kutaa Uffataa filattan! 👕\n\nUffata aadaa moo uffata ammayyaa barbaaddu?"),
-            "electronics": ("📱 Electronics", "Kutaa Electronics filattan! 📱\n\nBilbila, kompiwutara, moo TV barbaaddu?"),
-            "coffee": ("☕ Buna", "Kutaa Bunaa filattan! ☕\n\nBuna dhiqamaa, buna jimaa, moo gosa buna akkamii barbaaddu?"),
-            "furniture": ("🛋️ Meeshaa Mana Keessaa", "Kutaa Meeshaa Mana Keessaa filattan! 🛋️\n\nMeeshaa ibsaa, firaashii, moo meeshaa nyaata ittiin bilcheessan barbaaddu?"),
-            "mini_market": ("🛒 Mia Suuqii", "Kutaa Mia Suuqii filattan! 🛒\n\nSaamunaa, zayitii, moo meeshaa biroo isiniif haa kenninu?"),
-            "grains": ("🌾 Midhaan Nyaataa", "Kutaa Midhaan Nyaataa filattan! 🌾\n\nQamadii, xaafii, boqqoolloo moo maal barbaaddu?"),
-            "other": ("➕ Other (Kaan)", "Filannoo biroo (Other) tuqtan! ➕\n\nMaaloo meeshaa ykn tajaajila barbaaddan barreeffamaan nuuf ergaa."),
-            "contact": (
-                "📞 Nu Quunnamaa",
-                "1. Join Community: https://t.me/imhammed2\n"
-                "2. Join Group: https://t.me/siifanupdat\n"
-                "3. Email: imhammed23@gmail.com\n"
-                "4. Phone: +251942422198",
-            ),
-        },
-    },
-    "am": {
-        "choose_lang": (
-            "እባክዎ የሚፈልጉትን ቋንቋ ይምረጡ፡\n"
-            "Maaloo afaan itti fayyadamuu barbaaddan filadhaa:\n"
-            "Please select your preferred language:"
-        ),
-        "welcome": (
-            "እንኳን ደህና መጡ — Waliin digital marketing bot! 🚀🛍️\n\n"
-            "ጥያቄ፡ ለንግድዎ ምን ያስፈልግዎታል?\n"
-            "✓ Payment approval bot\n"
-            "✓ Forecast future price Code\n"
-            "✓ Website application\n"
-            "✓ Business idea proposal generator website\n"
-            "✓ Video generator website application\n\n"
-            "በፍላጎትዎ መሰረት በተመጣጣኝ ዋጋ እንሰራለን።\n"
-            "ዋጋ ለመጠየቅ ከታች ያለውን አገልግሎት ይምረጡ ወይም ሀሳብዎን ይጻፉ! 💬\n\n"
-            "📌 ያግኙንና ይቀላቀሉን፡\n"
-            "1. Join Community: https://t.me/imhammed2\n"
-            "2. Join Group: https://t.me/siifanupdat\n"
-            "3. Email: imhammed23@gmail.com\n"
-            "4. Phone: +251942422198"
-        ),
-        "change_lang_btn": "🌐 ቋንቋ ቀይር (Language)",
-        "quote_cta": "ዋጋ ለመጠየቅ ስልክ ቁጥርዎን እና አጭር ዝርዝር እዚህ ይላኩ።",
-        "fallback": (
-            "✅ እናመሰግናለን! መልዕክትዎ ተመዝግቧል።\n"
-            "ከታች ያሉትን አማራጮች ይጠቀሙ፣ /start ይጫኑ፣ ወይም ቋንቋ ለመቀየር /lang ይጠቀሙ።"
-        ),
-        "categories": {
-            "digital_marketing": (
-                "💻 Digital Marketing & Tech",
-                "እንኳን ደህና መጡ — Waliin digital marketing bot! 💻\n\n"
-                "ዋጋ ለመጠየቅ የሚፈልጉትን አገልግሎት ከታች ይምረጡ፡",
-            ),
-            "house": ("🏠 ቤት ሽያጭ", "የቤት ሽያጭ ክፍል መርጠዋል! 🏠\n\nየመኖሪያ ቤት ወይስ የንግድ ቤት ይፈልጋሉ? ከየት አካባቢ?"),
-            "construction": ("🏗️ የኮንስትራክሽን እቃዎች", "የኮንስትራክሽን እቃዎች ክፍል መርጠዋል! 🏗️\n\nሲሚንቶ፣ ቆርቆሮ፣ ብረት ወይስ ምን እናቅርብልዎ?"),
-            "car": ("🚗 መኪና", "የመኪና ክፍል መርጠዋል! 🚗\n\nየጭነት መኪና ወይስ የትራንስፖርት/የግል መኪና ይፈልጋሉ? ምን አይነት?"),
-            "clothes": ("👕 አልባሳት", "የአልባሳት ክፍል መርጠዋል! 👕\n\nባህላዊ ልብስ ወይስ ዘመናዊ ልብስ ይፈልጋሉ?"),
-            "electronics": ("📱 ኤሌክትሮኒክስ", "የኤሌክትሮኒክስ ክፍል መርጠዋል! 📱\n\nስልክ፣ ኮምፒውተር፣ ወይስ ቲቪ ይፈልጋሉ?"),
-            "coffee": ("☕ ቡና", "የቡና ክፍል መርጠዋል! ☕\n\nታጥቦ የታጠበ (Washed)፣ ጅማ/ሰንፔር፣ ወይስ ምን አይነት ቡና ይፈልጋሉ?"),
-            "furniture": ("🛋️ የቤት እቃዎች", "የቤት እቃዎች ክፍል መርጠዋል! 🛋️\n\nመብራት፣ ፍራሽ፣ ወይስ የማብሰያ እቃዎች ይፈልጋሉ?"),
-            "mini_market": ("🛒 ሚኒ ማርኬት", "የሚኒ ማርኬት ክፍል መርጠዋል! 🛒\n\nሳሙና፣ ዘይት፣ ወይስ ሌሎች እቃዎች እንስጥዎት?"),
-            "grains": ("🌾 የእህል ምርቶች", "የእህል ምርቶች ክፍል መርጠዋል! 🌾\n\nስንዴ፣ ጤፍ፣ በቆሎ ወይስ ምን ይፈልጋሉ?"),
-            "other": ("➕ ሌላ (Other)", "ሌላ አማራጭ መርጠዋል! ➕\n\nእባክዎ የሚፈልጉትን እቃ ወይም አገልግሎት በጽሁፍ ይላኩልን።"),
-            "contact": (
-                "📞 ያግኙን",
-                "1. Join Community: https://t.me/imhammed2\n"
-                "2. Join Group: https://t.me/siifanupdat\n"
-                "3. Email: imhammed23@gmail.com\n"
-                "4. Phone: +251942422198",
-            ),
-        },
-    },
-    "en": {
-        "choose_lang": (
-            "Please select your preferred language:\n"
-            "Maaloo afaan itti fayyadamuu barbaaddan filadhaa:\n"
-            "እባክዎ የሚፈልጉትን ቋንቋ ይምረጡ፡"
-        ),
-        "welcome": (
-            "Welcome to Waliin digital marketing bot! 🚀🛍️\n\n"
-            "What does your business need?\n"
-            "✓ Payment approval bot\n"
-            "✓ Forecast future price Code\n"
-            "✓ Website application\n"
-            "✓ Business idea proposal generator website\n"
-            "✓ Video generator website application\n\n"
-            "We build custom solutions at fair, affordable prices.\n"
-            "Tap a service below to request a quote or send your ideas! 💬\n\n"
-            "📌 Community & Contact:\n"
-            "1. Join Community: https://t.me/imhammed2\n"
-            "2. Join Group: https://t.me/siifanupdat\n"
-            "3. Email: imhammed23@gmail.com\n"
-            "4. Phone: +251942422198"
-        ),
-        "change_lang_btn": "🌐 Change Language",
-        "quote_cta": "Reply with your phone number and a brief note to get a quote.",
-        "fallback": (
-            "✅ Thank you! Your message has been recorded.\n"
-            "Use the menu below, tap /start, or use /lang to switch language."
-        ),
-        "categories": {
-            "digital_marketing": (
-                "💻 Digital Marketing & Tech",
-                "Welcome to Waliin digital marketing bot! 💻\n\n"
-                "Select a service below to request a quote:",
-            ),
-            "house": ("🏠 Real Estate / Houses", "You selected Real Estate! 🏠\n\nAre you looking for a residential home or a commercial property? Which area?"),
-            "construction": ("🏗️ Construction Materials", "You selected Construction Materials! 🏗️\n\nCement, corrugated iron sheets, rebar, or what would you like us to supply?"),
-            "car": ("🚗 Vehicles / Cars", "You selected Vehicles! 🚗\n\nAre you looking for a cargo/commercial vehicle or passenger car? Which type?"),
-            "clothes": ("👕 Clothing", "You selected Clothing! 👕\n\nAre you looking for traditional wear or modern fashion?"),
-            "electronics": ("📱 Electronics", "You selected Electronics! 📱\n\nAre you looking for a phone, laptop/computer, or TV?"),
-            "coffee": ("☕ Coffee", "You selected Coffee! ☕\n\nWashed, sundried/unwashed, or which specific coffee grade/origin do you need?"),
-            "furniture": ("🛋️ Household Furniture", "You selected Household Furniture! 🛋️\n\nLighting, mattresses, or kitchen/cooking items?"),
-            "mini_market": ("🛒 Mini Market", "You selected Mini Market! 🛒\n\nSoap, cooking oil, or other everyday items?"),
-            "grains": ("🌾 Food Grains", "You selected Food Grains! 🌾\n\nWheat, teff, maize/corn, or other grains?"),
-            "other": ("➕ Other", "You selected Other! ➕\n\nPlease send us a message describing what you are looking for."),
-            "contact": (
-                "📞 Contact Us",
-                "1. Join Community: https://t.me/imhammed2\n"
-                "2. Join Group: https://t.me/siifanupdat\n"
-                "3. Email: imhammed23@gmail.com\n"
-                "4. Phone: +251942422198",
-            ),
-        },
-    },
+LANG_LABELS = {
+    "om": "Afaan Oromoo",
+    "am": "Afaan Amharic",
+    "en": "English",
 }
 
-LANG_BUTTONS = {
-    "🇪🇹 Afaan Oromoo": "om",
-    "🇪🇹 አማርኛ (Amharic)": "am",
-    "🇬🇧 English": "en",
+CHANGE_LANG_LABELS = {
+    "om": "🌐 Change Language",
+    "am": "🌐 ቋንቋ ቀይር",
+    "en": "🌐 Change Language",
 }
 
-CATEGORY_ORDER = [
-    "digital_marketing",
-    "house",
-    "construction",
-    "car",
-    "clothes",
-    "electronics",
-    "coffee",
-    "furniture",
-    "mini_market",
-    "grains",
-    "other",
-    "contact",
-]
+ALL_CATEGORY_LABELS = set()
+LABEL_TO_KEY = {}
+for key, om_lbl, am_lbl, en_lbl in CATEGORIES:
+    for lbl in (om_lbl, am_lbl, en_lbl):
+        ALL_CATEGORY_LABELS.add(lbl)
+        LABEL_TO_KEY[lbl] = key
+
+ALL_CHANGE_LANG_LABELS = set(CHANGE_LANG_LABELS.values())
 
 
-def build_language_markup():
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    buttons = [types.KeyboardButton(label) for label in LANG_BUTTONS.keys()]
-    markup.add(*buttons)
-    return markup
+def get_lang(chat_id: int) -> str:
+    return USER_STATE.get(chat_id, {}).get("lang", "om")
 
 
-def build_main_menu(lang: str):
-    lang_data = TEXTS.get(lang, TEXTS["om"])
-    cats = lang_data["categories"]
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    buttons = [types.KeyboardButton(cats[key][0]) for key in CATEGORY_ORDER]
-    markup.add(*buttons)
-    markup.add(types.KeyboardButton(lang_data["change_lang_btn"]))
-    return markup
+def set_lang(chat_id: int, lang: str) -> None:
+    if chat_id not in USER_STATE:
+        USER_STATE[chat_id] = {}
+    USER_STATE[chat_id]["lang"] = lang
 
 
-def build_services_inline_markup(lang: str):
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    for key in SERVICE_ORDER:
-        label = SERVICES[key]["btn"].get(lang, SERVICES[key]["btn"]["en"])
-        markup.add(types.InlineKeyboardButton(text=label, callback_data=f"service:{key}"))
-    return markup
+def set_category(chat_id: int, cat_key: str) -> None:
+    if chat_id not in USER_STATE:
+        USER_STATE[chat_id] = {}
+    USER_STATE[chat_id]["category"] = cat_key
 
 
-def find_category_key(lang: str, text: str):
-    cats = TEXTS[lang]["categories"]
-    for key, (btn_label, _) in cats.items():
-        if text == btn_label:
-            return key
-    for _, l_data in TEXTS.items():
-        for key, (btn_label, _) in l_data["categories"].items():
-            if text == btn_label:
-                return key
-    return None
+def build_main_keyboard(lang: str) -> types.ReplyKeyboardMarkup:
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    idx = 1 if lang == "om" else (2 if lang == "am" else 3)
+
+    rows = []
+    for i in range(0, len(CATEGORIES), 2):
+        pair = CATEGORIES[i : i + 2]
+        btns = [types.KeyboardButton(item[idx]) for item in pair]
+        rows.append(btns)
+
+    for r in rows:
+        kb.row(*r)
+
+    kb.row(types.KeyboardButton(CHANGE_LANG_LABELS.get(lang, "🌐 Change Language")))
+    return kb
 
 
-def ask_gemini(prompt_text: str, lang: str) -> str:
+def build_language_keyboard() -> types.ReplyKeyboardMarkup:
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
+    kb.row(types.KeyboardButton("Afaan Oromoo"))
+    kb.row(types.KeyboardButton("Afaan Amharic"))
+    kb.row(types.KeyboardButton("English"))
+    return kb
+
+
+def clean_text(text: str) -> str:
+    if not text:
+        return ""
+    return text.replace("**", "").replace("*", "").strip()
+
+
+def footer_text(lang: str) -> str:
+    if lang == "am":
+        return (
+            "ማሳሰቢያ፡ ይህ የፋይናንስ ምክር አይደለም፤ በጥንቃቄ ውሳኔ ይስጡ።\n\n"
+            "ለተጨማሪ እገዛ በ @imhammed23 ሊያግኙን ይችላሉ።"
+        )
+    if lang == "en":
+        return (
+            "Note: This is not financial advice; decide carefully.\n\n"
+            "For additional support, contact us on Telegram at @imhammed23."
+        )
+    return (
+        "Hubachiisa: Kun gorsa faayinaansii miti, of eeggannoon murteessi.\n\n"
+        "Deeggarsa dabalataatiif karaa Telegram @imhammed23 irratti nu qunnamaa!"
+    )
+
+
+def welcome_text(lang: str) -> str:
+    if lang == "am":
+        return (
+            "ሰላም! እንደምን አሉ? ወደ ዋሊፍ ትሬዲንግ ቦት (Waliif Trading Bot) እንኳን በደህና መጡ። "
+            "በምን ልረዳዎት እችላለሁ?\n\n"
+            + footer_text(lang)
+        )
+    if lang == "en":
+        return (
+            "Welcome! I am the Waliif Trading Bot assistant. How can I help you today?\n\n"
+            + footer_text(lang)
+        )
+    return (
+        "Baga nagaan dhuftan! Ani gargaaraa maamiltootaa Waliif Trading Bot ti. "
+        "Maal irratti si gargaaruu danda'a?\n\n"
+        + footer_text(lang)
+    )
+
+
+def category_intro_text(lang: str, cat_label: str) -> str:
+    if lang == "am":
+        return (
+            f"ሰላም! ከዋሊፍ ትሬዲንግ ቦት እንኳን በደህና መጡ።\n\n"
+            f"ስለ {cat_label} መረጃ ለማግኘት ወደ እኛ መምጣትዎ ጥሩ ነው! በምን ልንረዳዎት እንችላለን?\n\n"
+            + footer_text(lang)
+        )
+    if lang == "en":
+        return (
+            f"Hello! Welcome to Waliif Trading Bot.\n\n"
+            f"Great to have you here for {cat_label} inquiries. How can we assist you?\n\n"
+            + footer_text(lang)
+        )
+    return (
+        f"Akkam jirtu! Waliif Trading Bot irraa nagaan dhuftan.\n\n"
+        f"Odeeffannoo {cat_label} argachuuf gara keenya dhufuun keessaa gaarii dha! "
+        f"Maal irratti si gargaaruu dandeenya?\n\n"
+        + footer_text(lang)
+    )
+
+
+def forward_to_admin(user: types.User, text: str, event_type: str = "message") -> None:
+    if not ADMIN_CHAT_ID or not TOKEN:
+        logger.warning("Admin forwarding skipped: ADMIN_CHAT_ID=%s", ADMIN_CHAT_ID)
+        return
+
+    full_name = " ".join(x for x in [user.first_name, user.last_name] if x).strip() or "Unknown"
+    username = f"@{user.username}" if user.username else "no_username"
+    msg = (
+        f"[Waliif Trading Bot | {event_type}]\n"
+        f"User: {full_name} ({username})\n"
+        f"User ID: {user.id}\n"
+        f"Text: {text}"
+    )
+    try:
+        bot.send_message(ADMIN_CHAT_ID, msg)
+        logger.info("Forwarded to admin %s", ADMIN_CHAT_ID)
+    except Exception as e:
+        logger.error("Failed to forward to admin %s: %s", ADMIN_CHAT_ID, e)
+
+
+def call_gemini_with_retry(prompt: str, lang: str) -> str:
     if not GEMINI_API_KEY:
-        return ""
-    lang_instruction = {
-        "om": "Deebii kee Afaan Oromootiin gabaabaa fi ifa ta'een kenni.",
-        "am": "መልስዎን በአማርኛ አጭር እና ግልጽ አድርገው ይስጡ።",
-        "en": "Reply concisely and clearly in English.",
-    }.get(lang, "Reply concisely and clearly.")
+        if lang == "am":
+            return "የAI ቁልፍ አልተዋቀረም። እባክዎ @imhammed23 ያግኙ።"
+        if lang == "en":
+            return "AI key is not configured. Please contact @imhammed23."
+        return "Furtuun AI hin qophoofne. Maaloo @imhammed23 qunnamaa."
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    lang_name = LANG_LABELS.get(lang, "Afaan Oromoo")
+    system_instruction = (
+        f"You are Waliif Trading Bot assistant. Reply strictly in {lang_name}. "
+        "Keep answers concise, practical, and well-structured for trade, sourcing, logistics, and market inquiries. "
+        "Do NOT use asterisks (* or **) for formatting. Do not invent prices or guarantees."
     )
+
+    models_to_try = [m for m in [GEMINI_MODEL, GEMINI_FALLBACK_MODEL] if m]
     payload = {
-        "contents": [
-            {
-                "parts": [
-                    {
-                        "text": (
-                            f"{lang_instruction}\n"
-                            "You are Waliif Trading Bot assistant. For trading questions, note it is not financial advice.\n\n"
-                            f"User message: {prompt_text}"
-                        )
-                    }
-                ]
-            }
-        ]
+        "contents": [{"parts": [{"text": f"{system_instruction}\n\nUser inquiry: {prompt}"}]}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 700},
     }
-    try:
-        resp = requests.post(url, json=payload, timeout=25)
-        resp.raise_for_status()
-        data = resp.json()
-        candidates = data.get("candidates") or []
-        parts = ((candidates[0].get("content") or {}).get("parts")) or []
-        return (parts[0].get("text") or "").strip()
-    except Exception as err:
-        app.logger.warning(f"Gemini request failed: {err}")
-        return ""
 
+    for model_name in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        for attempt in range(3):
+            try:
+                resp = requests.post(
+                    url,
+                    params={"key": GEMINI_API_KEY},
+                    json=payload,
+                    timeout=25,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    candidates = data.get("candidates") or []
+                    if candidates:
+                        parts = (candidates[0].get("content") or {}).get("parts") or []
+                        out = "".join(p.get("text", "") for p in parts).strip()
+                        if out:
+                            return clean_text(out)
+                elif resp.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                else:
+                    logger.error("Gemini HTTP %s on %s: %s", resp.status_code, model_name, resp.text[:300])
+                    break
+            except Exception as e:
+                logger.error("Gemini request error on %s: %s", model_name, e)
+                time.sleep(1.5 * (attempt + 1))
 
-def forward_to_admin(message, lang: str, text: str):
-    if not ADMIN_CHAT_ID:
-        return
-    username = f"@{message.from_user.username}" if message.from_user.username else "No username"
-    full_name = message.from_user.first_name or "User"
-    active_cat = user_selected_category.get(message.from_user.id, "General / Unspecified")
-    active_service = user_selected_service.get(message.from_user.id, "None")
-    admin_note = (
-        "📩 New Client Message\n"
-        f"Name: {full_name} ({username})\n"
-        f"ID: {message.from_user.id}\n"
-        f"Lang: {lang}\n"
-        f"Category: {active_cat}\n"
-        f"Service: {active_service}\n"
-        f"Message: {text}"
-    )
-    try:
-        bot.send_message(ADMIN_CHAT_ID, admin_note)
-    except Exception as err:
-        app.logger.warning(f"Failed to forward to admin: {err}")
-
-
-@bot.message_handler(commands=["start", "lang"])
-def send_welcome_or_lang(message):
-    prompt = TEXTS["om"]["choose_lang"]
-    bot.reply_to(message, prompt, reply_markup=build_language_markup())
-
-
-@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("service:"))
-def handle_service_quote_request(call):
-    user_id = call.from_user.id
-    service_key = call.data.split(":", 1)[1]
-    if service_key not in SERVICES:
-        bot.answer_callback_query(call.id, "Service not found.")
-        return
-
-    lang = user_languages.get(user_id, "om")
-    user_selected_category[user_id] = "digital_marketing"
-    user_selected_service[user_id] = service_key
-
-    service_data = SERVICES[service_key]
-    prompt = service_data["prompt"].get(lang, service_data["prompt"]["en"])
-    cta = TEXTS[lang]["quote_cta"]
-
-    bot.answer_callback_query(call.id)
-    bot.send_message(
-        call.message.chat.id,
-        f"{prompt}\n\n{cta}",
-        reply_markup=build_main_menu(lang),
+    if lang == "am":
+        return (
+            "አሁን የAI አገልግሎት ከፍተኛ ጫና ላይ ነው። እባክዎ ከጥቂት ደቂቃ በኋላ ይሞክሩ ወይም በ @imhammed23 ያግኙ።\n\n"
+            + footer_text(lang)
+        )
+    if lang == "en":
+        return (
+            "The AI service is currently experiencing high demand. Please try again shortly or contact @imhammed23.\n\n"
+            + footer_text(lang)
+        )
+    return (
+        "Yeroo ammaa tajaajilli AI yaaddoo/dhiibbaa guddaa keessa jira. Maaloo yeroo muraasa booda irra deebi'aa ykn @imhammed23 qunnamaa.\n\n"
+        + footer_text(lang)
     )
 
 
-@bot.message_handler(func=lambda message: True)
-def handle_messages(message):
-    user_id = message.from_user.id
+@bot.message_handler(commands=["start"])
+def handle_start(message: types.Message):
+    chat_id = message.chat.id
+    lang = get_lang(chat_id)
+    forward_to_admin(message.from_user, "/start", event_type="start")
+    bot.send_message(chat_id, welcome_text(lang), reply_markup=build_main_keyboard(lang))
+
+
+@bot.message_handler(commands=["id"])
+def handle_id(message: types.Message):
+    bot.send_message(message.chat.id, f"Chat ID: {message.chat.id}\nUser ID: {message.from_user.id}")
+
+
+@bot.message_handler(func=lambda m: True, content_types=["text"])
+def handle_text(message: types.Message):
+    chat_id = message.chat.id
     text = (message.text or "").strip()
+    lang = get_lang(chat_id)
 
-    if text in LANG_BUTTONS:
-        selected_lang = LANG_BUTTONS[text]
-        user_languages[user_id] = selected_lang
-        bot.reply_to(
-            message,
-            TEXTS[selected_lang]["welcome"],
-            disable_web_page_preview=True,
-            reply_markup=build_services_inline_markup(selected_lang),
+    # Always forward user activity to admin
+    forward_to_admin(message.from_user, text, event_type="message")
+
+    # Language selection
+    if text in ALL_CHANGE_LANG_LABELS:
+        prompt = (
+            "Akkam jirtu! Afaan kam fayyadamuun barbaaddu? (Afaan Oromoo, Amharic, ykn English?)\n\n"
+            + footer_text(lang)
         )
-        bot.send_message(
-            message.chat.id,
-            TEXTS[selected_lang]["categories"]["digital_marketing"][0],
-            reply_markup=build_main_menu(selected_lang),
-        )
+        bot.send_message(chat_id, prompt, reply_markup=build_language_keyboard())
         return
 
-    lang = user_languages.get(user_id, "om")
-    lang_data = TEXTS[lang]
-
-    if text == lang_data["change_lang_btn"] or text in {
-        TEXTS["om"]["change_lang_btn"],
-        TEXTS["am"]["change_lang_btn"],
-        TEXTS["en"]["change_lang_btn"],
-    }:
-        bot.reply_to(message, lang_data["choose_lang"], reply_markup=build_language_markup())
+    if text in ("Afaan Oromoo", "Afaan Amharic", "English"):
+        new_lang = "om" if text == "Afaan Oromoo" else ("am" if text == "Afaan Amharic" else "en")
+        set_lang(chat_id, new_lang)
+        bot.send_message(chat_id, welcome_text(new_lang), reply_markup=build_main_keyboard(new_lang))
         return
 
-    cat_key = find_category_key(lang, text)
-    if cat_key:
-        user_selected_category[user_id] = cat_key
-        _, reply_text = lang_data["categories"][cat_key]
-        reply_markup = (
-            build_services_inline_markup(lang)
-            if cat_key == "digital_marketing"
-            else build_main_menu(lang)
-        )
-        bot.reply_to(
-            message,
-            reply_text,
-            disable_web_page_preview=True,
-            reply_markup=reply_markup,
-        )
+    # Category buttons
+    if text in ALL_CATEGORY_LABELS:
+        cat_key = LABEL_TO_KEY[text]
+        set_category(chat_id, cat_key)
+
+        if cat_key == "contact":
+            bot.send_message(chat_id, footer_text(lang), reply_markup=build_main_keyboard(lang))
+            return
+
+        intro = category_intro_text(lang, text)
+        bot.send_message(chat_id, intro, reply_markup=build_main_keyboard(lang))
         return
 
-    forward_to_admin(message, lang, text)
-
-    ai_reply = ask_gemini(text, lang) if text else ""
-    reply_text = ai_reply or lang_data["fallback"]
-    bot.reply_to(message, reply_text, reply_markup=build_main_menu(lang))
-
-
-@app.route("/", methods=["GET"])
-def health_check():
-    return f"Waliif Trading Bot backend is running! (model: {GEMINI_MODEL})", 200
+    # Free-text inquiry -> Gemini
+    cat_key = USER_STATE.get(chat_id, {}).get("category", "general")
+    ai_reply = call_gemini_with_retry(f"Category: {cat_key}\nQuestion: {text}", lang)
+    final_reply = f"{ai_reply}\n\n{footer_text(lang)}" if "Hubachiisa:" not in ai_reply and "ማሳሰቢያ፡" not in ai_reply and "Note:" not in ai_reply else ai_reply
+    bot.send_message(chat_id, final_reply, reply_markup=build_main_keyboard(lang))
 
 
-@app.route("/telegram-webhook", methods=["POST"])
-def telegram_webhook():
-    payload = request.get_json(silent=True)
-    if not payload:
-        return jsonify({"ok": False, "error": "Invalid JSON"}), 400
-    update = telebot.types.Update.de_json(payload)
+@app.get("/")
+def health():
+    return f"Waliif Trading Bot backend is running! (model: {GEMINI_MODEL}, admin_id: {ADMIN_CHAT_ID})", 200
+
+
+@app.post("/webhook")
+def webhook():
+    if WEBHOOK_SECRET:
+        header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if header_secret != WEBHOOK_SECRET:
+            return jsonify({"ok": False, "error": "unauthorized"}), 403
+
+    if not TOKEN:
+        return jsonify({"ok": False, "error": "missing token"}), 500
+
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({"ok": False}), 400
+
+    update = telebot.types.Update.de_json(data)
     bot.process_new_updates([update])
     return jsonify({"ok": True}), 200
 
