@@ -1,3 +1,3 @@
-# Waliif Trading Bot (`@Waliintredingbot`)
+# Waliif Trading Bot (`@Waliiftredingbot`)
 
 Flask & Gunicorn backend for Telegram webhook (`/telegram-webhook`) and web chat (`/web-chat`) powered by Gemini AI.
