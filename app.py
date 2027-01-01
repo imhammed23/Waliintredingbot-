@@ -22,7 +22,7 @@ def _parse_admin_chat_id() -> int:
 
 TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip()
 ADMIN_CHAT_ID = _parse_admin_chat_id()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
@@ -93,14 +93,10 @@ def build_main_keyboard(lang: str) -> types.ReplyKeyboardMarkup:
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     idx = 1 if lang == "om" else (2 if lang == "am" else 3)
 
-    rows = []
     for i in range(0, len(CATEGORIES), 2):
         pair = CATEGORIES[i : i + 2]
         btns = [types.KeyboardButton(item[idx]) for item in pair]
-        rows.append(btns)
-
-    for r in rows:
-        kb.row(*r)
+        kb.row(*btns)
 
     kb.row(types.KeyboardButton(CHANGE_LANG_LABELS.get(lang, "🌐 Change Language")))
     return kb
@@ -281,10 +277,8 @@ def handle_text(message: types.Message):
     text = (message.text or "").strip()
     lang = get_lang(chat_id)
 
-    # Always forward user activity to admin
     forward_to_admin(message.from_user, text, event_type="message")
 
-    # Language selection
     if text in ALL_CHANGE_LANG_LABELS:
         prompt = (
             "Akkam jirtu! Afaan kam fayyadamuun barbaaddu? (Afaan Oromoo, Amharic, ykn English?)\n\n"
@@ -299,7 +293,6 @@ def handle_text(message: types.Message):
         bot.send_message(chat_id, welcome_text(new_lang), reply_markup=build_main_keyboard(new_lang))
         return
 
-    # Category buttons
     if text in ALL_CATEGORY_LABELS:
         cat_key = LABEL_TO_KEY[text]
         set_category(chat_id, cat_key)
@@ -312,10 +305,10 @@ def handle_text(message: types.Message):
         bot.send_message(chat_id, intro, reply_markup=build_main_keyboard(lang))
         return
 
-    # Free-text inquiry -> Gemini
     cat_key = USER_STATE.get(chat_id, {}).get("category", "general")
     ai_reply = call_gemini_with_retry(f"Category: {cat_key}\nQuestion: {text}", lang)
-    final_reply = f"{ai_reply}\n\n{footer_text(lang)}" if "Hubachiisa:" not in ai_reply and "ማሳሰቢያ፡" not in ai_reply and "Note:" not in ai_reply else ai_reply
+    has_footer = any(mark in ai_reply for mark in ("Hubachiisa:", "ማሳሰቢያ፡", "Note:"))
+    final_reply = ai_reply if has_footer else f"{ai_reply}\n\n{footer_text(lang)}"
     bot.send_message(chat_id, final_reply, reply_markup=build_main_keyboard(lang))
 
 
